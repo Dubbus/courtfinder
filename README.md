@@ -1,7 +1,13 @@
 # courtfinder
 
-https://courtfinder.dubbus.com: ZIP → radius → tennis courts, ranked by how dry they are right now.
-Python stdlib only (no pip deps); frontend is vanilla JS + Leaflet (unpkg, SRI-pinned).
+**Is the tennis court dry yet?** Live at https://courtfinder.dubbus.com
+
+Enter a ZIP and a radius; get every tennis court nearby ranked by how dry it is right now, when it will
+be dry, and when the next rain hits. Each court gets an hourly drying simulation from the last 3 days of
+rain through the forecast, using sun position vs. the trees around the court, the slope of the ground
+(1 m lidar elevation), and the court surface. Courts are colour-coded free / paid / private.
+
+Python stdlib only (no pip deps); frontend is vanilla JS + Leaflet (unpkg, SRI-pinned). MIT licensed.
 
 ## Data
 | What | Source | Cache |
@@ -29,7 +35,7 @@ Status thresholds per surface (hard / clay / grass / turf). Untagged surface →
 
 ## Run / deploy
 ```
-PORT=8095 python3 server.py            # local
-./deploy/deploy.sh                      # rsync to chumbusdev ~/courtfinder, user unit `courtfinder`
+PORT=8095 python3 server.py            # local, http://127.0.0.1:8095
+./deploy/deploy.sh                      # rsync to the server + systemd user unit `courtfinder`
 ```
-Tunnel ingress lives in ~/Projects/dubbus-hosting/chumbusdev/config.yml.
+Production sits behind a Cloudflare Tunnel; the server binds to loopback only.
