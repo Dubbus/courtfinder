@@ -1,0 +1,16 @@
+# systemd user unit on chumbusdev. Install to ~/.config/systemd/user/courtfinder.service.
+# Loopback only; the dubbus tunnel fronts it as courtfinder.dubbus.com.
+[Unit]
+Description=courtfinder (tennis court dryness)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/courtfinder
+Environment=HOST=127.0.0.1 PORT=8095 COURTFINDER_DB=%h/.local/share/courtfinder/cache.sqlite3
+ExecStartPre=/usr/bin/mkdir -p %h/.local/share/courtfinder
+ExecStart=/usr/bin/python3 -s server.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
