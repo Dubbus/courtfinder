@@ -158,7 +158,7 @@ def _geom(wkt):
 def fetch_osm(lat, lon, radius_m):
     """Tennis pitches in the radius (with tags and the park/school/club containing them),
     plus trees and woods within 35 m of them (for shade). Returned in an Overpass-like shape."""
-    key = f"osm3:{lat:.3f},{lon:.3f},{int(radius_m)}"
+    key = f"osm4:{lat:.3f},{lon:.3f},{int(radius_m)}"
     hit = cache_get(key)
     if hit:
         return hit
@@ -205,12 +205,16 @@ def fetch_osm(lat, lon, radius_m):
         e = pitches.get(r["osm"])
         if e is None:
             c, b = _geom(r["wkt"])
+            poly = None
+            if r["wkt"].startswith("POLYGON"):
+                ring = r["wkt"][r["wkt"].index("((") + 2:].split(")")[0]
+                poly = [[float(a), float(b_)] for a, b_ in _NUM.findall(ring)]
             tags = {"leisure": "pitch", "sport": r.get("sport", "tennis")}
             for k in ("surface", "name", "lit", "access", "indoor", "covered", "fee"):
                 if r.get(k):
                     tags[k] = r[k]
             e = pitches[r["osm"]] = {"type": typ, "id": int(oid), "tags": tags, "center": c, "bounds": b,
-                                     "_rank": 99}
+                                     "_rank": 99, "poly": poly}
         if r.get("pname"):
             rank = PARENT_RANK.get(r.get("pkind"), 5)
             if "tennis" in r["pname"].lower():
@@ -278,20 +282,46 @@ def fetch_weather(cells):
 
 # ---------------------------------------------------------------- elevation / topology
 RING_M = 18  # sample distance from the court center for slope
+SAMPLES_URL = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/getSamples"
 
 
-def _epqs(lat, lon):
-    url = ("https://epqs.nationalmap.gov/v1/json?" +
-           urllib.parse.urlencode({"x": f"{lon:.7f}", "y": f"{lat:.7f}", "wkid": 4326,
-                                   "units": "Meters", "includeDate": "false"}))
-    for _ in range(3):
-        try:
-            v = float(http_json(url, timeout=20)["value"])
+def usgs_samples(points):
+    """USGS 3DEP elevations (m) for [(lat, lon)], 1 m lidar where available. 1000 points/request."""
+    out, best_res = [], None
+    for k in range(0, len(points), 1000):
+        chunk = points[k:k + 1000]
+        geom = json.dumps({"points": [[round(lo, 7), round(la, 7)] for la, lo in chunk],
+                           "spatialReference": {"wkid": 4326}})
+        body = urllib.parse.urlencode({"geometry": geom, "geometryType": "esriGeometryMultipoint",
+                                       "returnFirstValueOnly": "true",
+                                       "interpolation": "RSP_BilinearInterpolation", "f": "json"}).encode()
+        last = None
+        for attempt in range(3):
+            try:
+                d = http_json(SAMPLES_URL, data=body, timeout=60)
+                break
+            except Exception as e:
+                last = e
+                time.sleep(1 + attempt)
+        else:
+            raise last
+        if "samples" not in d:
+            raise RuntimeError(str(d.get("error"))[:200])
+        # samples come back keyed by locationId (index into the multipoint)
+        vals = [None] * len(chunk)
+        res = None
+        for smp in d["samples"]:
+            try:
+                v = float(smp["value"])
+            except (TypeError, ValueError):
+                continue
             if v > -1000:
-                return v
-        except Exception:
-            time.sleep(0.5)
-    return None
+                vals[smp["locationId"]] = v
+                res = smp.get("resolution", res)
+        if res is not None:
+            best_res = res if best_res is None else min(best_res, res)
+        out.extend(vals)
+    return out, best_res
 
 
 def _openmeteo_elev(points):
@@ -301,44 +331,67 @@ def _openmeteo_elev(points):
     return http_json(url, timeout=20)["elevation"]
 
 
-_topo_pool = ThreadPoolExecutor(max_workers=12)
+_topo_pool = ThreadPoolExecutor(max_workers=6)
 _topo_inflight = set()
 _topo_lock = threading.Lock()
 
 
 def topo_key(lat, lon):
-    return f"topo:{lat:.5f},{lon:.5f}"
+    return f"topo3:{lat:.5f},{lon:.5f}"
 
 
-def compute_topo(lat, lon):
-    """Center + 8-point ring at RING_M from USGS 3DEP (1 m lidar DEM in most of the US).
-    slope: fitted plane gradient. depression_m: how far the court sits below its
-    surroundings (positive = low spot where runoff collects)."""
-    pts = [(lat, lon)]
+def compute_topo(lat, lon, pitches):
+    """Ring of 9 points for site slope/low-spot, plus a 1 m grid over each court outline
+    (puddles.analyze). pitches: [(id, poly or None)]."""
+    import puddles
+    ring_pts = [(lat, lon)]
     for k in range(8):
         a = math.radians(k * 45)
-        pts.append(offset(lat, lon, RING_M * math.cos(a), RING_M * math.sin(a)))
-    elev = [_epqs(*p) for p in pts]
-    source = "USGS 3DEP 1 m"
-    if any(e is None for e in elev):
+        ring_pts.append(offset(lat, lon, RING_M * math.cos(a), RING_M * math.sin(a)))
+    grids = []
+    for pid, poly in pitches:
+        g = puddles.grid_points(poly) if poly else None
+        grids.append((pid, g))
+    all_pts = list(ring_pts)
+    for _, g in grids:
+        if g:
+            all_pts.extend((la, lo) for _, lo, la in g[3])
+    source, res = "USGS 3DEP", None
+    try:
+        elev, res = usgs_samples(all_pts)
+        if res:
+            source = f"USGS 3DEP {res:g} m"
+        if any(e is None for e in elev[:9]):
+            raise RuntimeError("no lidar here")
+    except Exception:
         try:
-            elev = _openmeteo_elev(pts)
+            elev = _openmeteo_elev(ring_pts) + [None] * (len(all_pts) - 9)
             source = "Copernicus 90 m (coarse)"
         except Exception:
             return None
+    ring = elev[1:9]
     c = elev[0]
-    ring = elev[1:]
-    # least-squares plane over the ring: dz/dn, dz/de
     gn = sum(ring[k] * math.cos(math.radians(k * 45)) for k in range(8)) / (4 * RING_M)
     ge = sum(ring[k] * math.sin(math.radians(k * 45)) for k in range(8)) / (4 * RING_M)
-    slope = math.hypot(gn, ge)
-    aspect = (math.degrees(math.atan2(-ge, -gn)) + 360) % 360  # direction the ground faces (downhill)
-    depression = sum(ring) / 8 - c
-    return {"elev_m": round(c, 2), "slope": round(slope, 4), "aspect_deg": round(aspect),
-            "depression_m": round(depression, 3), "source": source}
+    out = {"elev_m": round(c, 2), "slope": round(math.hypot(gn, ge), 4),
+           "aspect_deg": round((math.degrees(math.atan2(-ge, -gn)) + 360) % 360),
+           "depression_m": round(sum(ring) / 8 - c, 3), "source": source, "courts": {}}
+    pos = 9
+    fine = source.startswith("USGS") and (res or 99) <= 2
+    for pid, g in grids:
+        if not g:
+            continue
+        f, nx, ny, cells = g
+        e = elev[pos:pos + len(cells)]
+        pos += len(cells)
+        if fine:
+            an = puddles.analyze(f, nx, ny, cells, e)
+            if an:
+                out["courts"][pid] = an
+    return out
 
 
-def topo_lookup(lat, lon):
+def topo_lookup(lat, lon, pitches):
     """Cached topology, or None while it is being fetched in the background."""
     key = topo_key(lat, lon)
     hit = cache_get(key)
@@ -351,9 +404,12 @@ def topo_lookup(lat, lon):
 
     def job():
         try:
-            t = compute_topo(lat, lon)
+            t = compute_topo(lat, lon, pitches)
             if t:
                 cache_put(key, t, ttl=None if t["source"].startswith("USGS") else 86400)
+        except Exception:
+            import traceback
+            traceback.print_exc()
         finally:
             with _topo_lock:
                 _topo_inflight.discard(key)

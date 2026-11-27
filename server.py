@@ -32,7 +32,7 @@ def courts(zipcode, radius_mi):
     now = time.time()
     out, pending = [], 0
     for s in sites:
-        topo = sources.topo_lookup(s["lat"], s["lon"])
+        topo = sources.topo_lookup(s["lat"], s["lon"], s["pitches"])
         if topo is None:
             pending += 1
         w = wx[(round(s["lat"] * 20) / 20, round(s["lon"] * 20) / 20)]

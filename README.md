@@ -4,7 +4,7 @@
 
 Enter a ZIP and a radius; get every tennis court nearby ranked by how dry it is right now, when it will
 be dry, and when the next rain hits. Each court gets an hourly drying simulation from the last 3 days of
-rain through the forecast, using sun position vs. the trees around the court, the slope of the ground
+rain through the forecast, plus a per-court puddle map (how much of the playing area is under water, and where), using sun position vs. the trees around the court, the slope of the ground
 (1 m lidar elevation), and the court surface. Courts are colour-coded free / paid / private.
 
 Python stdlib only (no pip deps); frontend is vanilla JS + Leaflet (unpkg, SRI-pinned). MIT licensed.
@@ -21,6 +21,20 @@ Python stdlib only (no pip deps); frontend is vanilla JS + Leaflet (unpkg, SRI-p
 Overpass was dropped (overloaded: 15-50 s per query). ohsome's geometry endpoints return 403.
 QLever quirks: OPTIONALs right after `SERVICE spatialSearch:` trip an assertion, so the court join
 sits in a sub-SELECT. Buildings can't be joined (OOM on the public instance), so shade = trees only.
+
+## Puddles (puddles.py)
+Overall dryness isn't enough: a court can be dry except for a puddle on the baseline. Each court's OSM outline
+gets a 1 m grid, aligned to its long axis, sampled from USGS 3DEP lidar (`getSamples`, 1000 points/request).
+- **Real sags:** priority-flood fill of the smoothed surface; fill depth > 3 mm is a basin, filled from the
+  cells that drain into it (D8 routing) and overflowing off the court.
+- **Birdbaths:** 2-3 mm dips are below lidar accuracy (~6-9 mm noise around the court's plane), so they're
+  estimated per cell from what lidar *can* see: where the court flattens below its ~0.8-1% build fall
+  (5x5 local slope) and where sheet flow converges (flow accumulation). Wetted area shrinks with
+  sqrt(volume), so puddles dry out in finite time; they evaporate faster on warm dark pavement.
+
+Output: % of the playing area (inside the doubles lines) under water per court, hourly, when it clears,
+and a per-court map. "Playable" = surface dry or damp and < 1% puddle cover. The birdbath numbers are
+calibrated by judgement, not against observations.
 
 ## Access colours
 Green = free, red = paid, yellow = private. From OSM `access` / `fee` on the courts, else on the park/club

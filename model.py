@@ -14,6 +14,8 @@ sun's actual position and the trees/buildings OpenStreetMap has next to the cour
 import math
 import time
 
+import puddles
+
 from sources import bearing_deg, dist_m
 
 # ---------------------------------------------------------------- surfaces
@@ -129,7 +131,7 @@ def build_sites(elements, lat0, lon0, radius_m):
         t = e.get("tags", {})
         cls, assumed = surface_class(t.get("surface"))
         info.append(dict(id=f'{e["type"][0]}{e["id"]}', lat=c["lat"], lon=c["lon"], tags=t, cls=cls,
-                         assumed=assumed, covered=_is_covered(t)))
+                         assumed=assumed, covered=_is_covered(t), poly=e.get("poly")))
     parent = list(range(len(info)))
 
     def find(i):
@@ -177,7 +179,7 @@ def build_sites(elements, lat0, lon0, radius_m):
             cls=g[0]["cls"], surface_tag=next((t.get("surface") for t in tags if t.get("surface")), None),
             surface_assumed=all(p["assumed"] for p in g), covered=g[0]["covered"],
             lit=any(t.get("lit") == "yes" for t in tags), access=access, cost=cost, cost_inferred=cost_inferred, cost_why=cost_why, extent=extent, shade_objs=near,
-            osm=[p["id"] for p in g]))
+            osm=[p["id"] for p in g], pitches=[(p["id"], p["poly"]) for p in g]))
     sites.sort(key=lambda s: s["dist_mi"])
     return sites
 
@@ -285,13 +287,23 @@ def simulate(site, wx, topo, now=None):
         sm = g("soil_moisture_0_to_1cm", 0, 0.25)
         W = S["store"] * max(0.0, min(1.0, (sm - 0.15) / 0.3))
     wser, shser = [], []
+    rain_raw, evap_open, coef = [], [], []
     month = time.gmtime(now).tm_mon
     for i in range(n):
         ts = T[i] + 1800  # mid-hour
         az, el = sun_position(ts, site["lat"], site["lon"])
         shade = 1.0 if site["covered"] else shade_fraction(site, az, el, month)
         temp = g("temperature_2m", i, 10)
-        p = g("precipitation", i) * runon
+        p_raw = g("precipitation", i)
+        p = p_raw * runon
+        # share of rain that ends up as standing water: hard courts shed nearly all of it;
+        # porous surfaces only once their top layer is saturated
+        if site["covered"]:
+            k_pud = 0.0
+        elif not S["store"]:
+            k_pud = 0.95
+        else:
+            k_pud = 0.9 if W >= 0.85 * S["store"] else (0.15 if site["cls"] == "turf" else 0.08)
         W += 0 if site["covered"] else p
         # drainage / runoff
         if S["store"]:
@@ -309,8 +321,14 @@ def simulate(site, wx, topo, now=None):
         u2 = g("wind_speed_10m", i) * 0.75 * (1 - 0.4 * min(shade, 1))
         e_aero = 0.26 * (1 + 0.54 * u2) * vpd_hpa / 24
         E = S["evap"] * (e_rad + e_aero)
+        # shallow water on dark pavement runs warm, so it evaporates faster than open water
+        E_pud = (rad * 0.94 * 0.6 * 3600 / 2.45e6 + e_aero) * (1.3 if site["cls"] == "hard" else 1.0)
         if temp < 0:
             E *= 0.2
+            E_pud *= 0.2
+        rain_raw.append(p_raw)
+        evap_open.append(E_pud)
+        coef.append(k_pud)
         W = max(0.0, W - E)
         # dew: clear calm nights cool the surface below the dew point
         if not site["covered"] and el < 0:
@@ -357,12 +375,35 @@ def simulate(site, wx, topo, now=None):
     day = [s for s, t in zip(shser, T) if s is not None and abs(t - T[i0]) < 12 * 3600]
     shade_day = round(sum(day) / len(day), 2) if day else None
 
+    # ---- puddles, per court
+    courts = []
+    tc = (topo or {}).get("courts", {})
+    for pid, poly in site.get("pitches", []):
+        an = tc.get(pid)
+        r = puddles.simulate(an, rain_raw, evap_open, coef, i0, flat_hint=flat)
+        clear_at = None
+        if r["pct"][i0] >= 1:
+            clear_at = next((T[i] for i in range(i0 + 1, n) if r["pct"][i] < 1), None)
+        courts.append(dict(id=pid, pct=r["pct"][i0], pct_series=r["pct"], clear_at=clear_at, sub_wet=r["sub_wet"],
+                           map=None if not an else dict(nx=an["nx"], ny=an["ny"], ac=an["ac"], bc=an["bc"],
+                                                         mask=an["mask"], inplay=an["inplay"], grid=r["grid"],
+                                                         slope=an["slope"], lines=not an["traced_at_lines"],
+                                                         angle=an["angle"])))
+    courts.sort(key=lambda c: c["pct"])
+    film_ok = status_at(i0) in ("dry", "damp", "indoor")
+    clear = sum(1 for c in courts if c["pct"] < 1) if film_ok else 0
+    pud_series = [round(max(c["pct_series"][i] for c in courts), 1) for i in range(n)] if courts else [0] * n
+    pud_clear_at = None
+    if courts and pud_series[i0] >= 1:
+        pud_clear_at = next((T[i] for i in range(i0 + 1, n) if pud_series[i] < 1), None)
+
     lo, hi = max(0, i0 - 24), min(n, i0 + 49)
     series = dict(
         t=T[lo:hi], w=[round(x, 3) for x in wser[lo:hi]],
         p=[round(g("precipitation", i), 2) for i in range(lo, hi)],
         pp=[g("precipitation_probability", i, None) for i in range(lo, hi)],
         st=[STATUS_ORDER.index(status_at(i)) for i in range(lo, hi)],
+        pud=pud_series[lo:hi],
         now=i0 - lo)
     return dict(status=st, score=score, water_mm=round(wser[i0], 2), dry_at=dry_at, next_rain=next_rain,
                 last_rain=last_rain, rain_24h=round(rain24, 1), rain_72h=round(rain72, 1),
@@ -371,4 +412,7 @@ def simulate(site, wx, topo, now=None):
                 rh_vpd=g("vapour_pressure_deficit", i0, None),
                 soil=g("soil_moisture_0_to_1cm", i0, None) if S["store"] else None,
                 pond_cap_mm=round(pond_cap, 2), thresholds=dict(dry=S["dry"], damp=S["damp"], wet=S["wet"]),
+                puddle_courts=[{k: v for k, v in c.items() if k != "pct_series"} for c in courts],
+                courts_clear=clear, puddle_max=pud_series[i0] if courts else 0,
+                puddle_clear_at=pud_clear_at, puddle_mapped=sum(1 for c in courts if c["map"]),
                 series=series)
